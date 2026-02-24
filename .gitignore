@@ -1,0 +1,151 @@
+# Python Backend
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual Environments
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+.venv/
+
+# Python Environment
+.env
+.env.local
+.env.*.local
+*.env
+
+# Model Files (Large) - Use Git LFS or store separately
+# These files are too large for regular Git (600+ MB)
+*.pth
+*.pt
+*.ckpt
+*.h5
+*.pb
+*.onnx
+
+# Model directories
+**/checkpoints/
+**/models/
+**/weights/
+Backend/prithvi_model/*.pt
+Backend/prithvi_model/*.pth
+
+# === Explicitly keep main Prithvi backbone + best fine-tuned checkpoint ===
+!Backend/prithvi_model/
+!Backend/prithvi_model/Prithvi_EO_V1_100M.pt
+!Backend/Model/checkpoints/prithvi_soil_best.pth
+
+# Data Files (Large)
+Data/
+*.tif
+*.tiff
+*.geotiff
+*.nc
+*.hdf5
+*.hdf
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+# PyCharm
+.idea/
+
+# VS Code
+.vscode/
+*.code-workspace
+
+# Frontend - Node
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+lerna-debug.log*
+.pnpm-debug.log*
+
+# Frontend - Build outputs
+dist/
+dist-ssr/
+build/
+*.local
+
+# Frontend - Vite
+.vite/
+vite.config.js.timestamp-*
+vite.config.ts.timestamp-*
+
+# Frontend - Environment
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# Frontend - Testing
+coverage/
+.nyc_output/
+
+# Frontend - Logs
+logs/
+*.log
+
+# OS Files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+Desktop.ini
+
+# Temporary files
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+.cache/
+
+# Hugging Face Cache
+.cache/
+huggingface/
+transformers_cache/
+
+# Analysis output images (generated files)
+Backend/Model/*.png
+Backend/Model/*.jpg
+Backend/Model/*.jpeg
+
+# Large test/sample images (keep public assets)
+annual_crop_*.png
+test_*.png
+sample_*.png
+
+# Test files
+test_*.py
+*_test.py
+tests/
+
+# Documentation builds
+docs/_build/
+site/
