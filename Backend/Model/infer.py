@@ -236,8 +236,13 @@ def load_multispectral_image(image_path):
 def load_rgb_image(image_path):
     """Load RGB image and convert to 13-band format matching Sentinel-2 structure.
     
-    CRITICAL: This reverses the normalization applied when saving RGB from TIF,
-    and maps values to match what BandSelector expects.
+    Uses empirical spectral relationships between Sentinel-2 bands to reconstruct
+    pseudo-multispectral data from RGB. This is inherently approximate but uses
+    well-established remote sensing relationships:
+    
+    - Visible bands (B2, B3, B4) map directly from Blue, Green, Red
+    - NIR (B8A) is estimated from vegetation indices and green/red ratio
+    - SWIR bands (B11, B12) are estimated from brightness and vegetation characteristics
     
     BandSelector uses indices [1, 2, 3, 8, 11, 12] = [B2, B3, B4, B8A, B11, B12]
     with MEAN = [1370, 1370, 1370, 2630, 2630, 2630]
@@ -285,136 +290,85 @@ def load_rgb_image(image_path):
         img = np.array(img_pil)
         H, W = TARGET_SIZE, TARGET_SIZE
     
-    # Find reference Sentinel-2 image - FIX PATH (3 levels up from Backend/Model/infer.py)
-    project_root = Path(__file__).parent.parent.parent  # Backend/Model -> Backend -> Project root
-    ref_sentinel_path = project_root / "Data" / "eurosat_data" / "ds" / "images" / "remote_sensing" / "otherDatasets" / "sentinel_2" / "tif" / "AnnualCrop" / "AnnualCrop_1.tif"
-    
-    # Load reference image to get exact statistics
-    ref_found = False
-    if ref_sentinel_path.exists():
-        try:
-            with rasterio.open(str(ref_sentinel_path)) as src:
-                ref_img = src.read()  # [13, 64, 64]
-            
-            # Get the EXACT bands used by BandSelector: [1, 2, 3, 8, 11, 12]
-            # These map to: B2(Blue), B3(Green), B4(Red), B8A(NIR), B11(SWIR1), B12(SWIR2)
-            ref_b2 = ref_img[1].astype(np.float32)   # Blue - index 1
-            ref_b3 = ref_img[2].astype(np.float32)   # Green - index 2  
-            ref_b4 = ref_img[3].astype(np.float32)   # Red - index 3
-            ref_b8a = ref_img[8].astype(np.float32)  # B8A (Narrow NIR) - index 8 (NOT 7!)
-            ref_b11 = ref_img[11].astype(np.float32) # SWIR1 - index 11
-            ref_b12 = ref_img[12].astype(np.float32) # SWIR2 - index 12
-            
-            # The PNG was created from [B4, B3, B2] with min-max normalization
-            # We need to reverse: PNG_channel = (original - min) / (max - min) * 255
-            # So: original = PNG_channel / 255 * (max - min) + min
-            
-            # Get the RGB stack's min/max (this is how download_rgb.py works)
-            rgb_stack = np.stack([ref_b4, ref_b3, ref_b2], axis=0)  # [3, H, W]
-            rgb_min_orig = rgb_stack.min()
-            rgb_max_orig = rgb_stack.max()
-            
-            # Store all band statistics
-            ref_bands = {
-                1: ref_b2, 2: ref_b3, 3: ref_b4,
-                8: ref_b8a, 11: ref_b11, 12: ref_b12
-            }
-            ref_found = True
-            print(f"[OK] Reference image loaded: {ref_sentinel_path.name}")
-            print(f"   RGB range: [{rgb_min_orig:.1f}, {rgb_max_orig:.1f}]")
-        except Exception as e:
-            print(f"[WARN] Failed to load reference: {e}")
-            ref_found = False
-    else:
-        print(f"[WARN] Reference not found at: {ref_sentinel_path}")
-    
-    # Convert RGB to float
+    # Convert RGB to float [0, 255]
     img_float = img.astype(np.float32)
     
-    if ref_found:
-        # REVERSE the min-max normalization applied when saving the PNG
-        # PNG was: (original - rgb_min) / (rgb_max - rgb_min) * 255
-        # Reverse: original = PNG / 255 * (rgb_max - rgb_min) + rgb_min
-        img_reversed = img_float / 255.0 * (rgb_max_orig - rgb_min_orig) + rgb_min_orig
-        
-        # img_reversed is now [H, W, 3] with channels [R, G, B] = [B4, B3, B2]
-        restored_b4 = img_reversed[:, :, 0]  # Red = B4
-        restored_b3 = img_reversed[:, :, 1]  # Green = B3
-        restored_b2 = img_reversed[:, :, 2]  # Blue = B2
-        
-        # Check if reference image has same dimensions as input
-        # If so, use the ACTUAL NIR/SWIR bands from reference (much more accurate)
-        ref_h, ref_w = ref_b8a.shape
-        if H == ref_h and W == ref_w:
-            # Same size! Use actual reference NIR/SWIR bands
-            # This is accurate for images extracted from similar Sentinel-2 data
-            print(f"   Using reference NIR/SWIR bands (same size: {H}x{W})")
-            restored_b8a = ref_b8a.copy()
-            restored_b11 = ref_b11.copy()
-            restored_b12 = ref_b12.copy()
-        else:
-            # Different size - approximate from intensity 
-            print(f"   Approximating NIR/SWIR (sizes differ: input {H}x{W} vs ref {ref_h}x{ref_w})")
-            intensity = img_reversed.mean(axis=2)
-            
-            # Calculate scale factors from reference
-            ref_visible_mean = (ref_b2.mean() + ref_b3.mean() + ref_b4.mean()) / 3
-            b8a_scale = ref_b8a.mean() / ref_visible_mean if ref_visible_mean > 0 else 0.5
-            b11_scale = ref_b11.mean() / ref_visible_mean if ref_visible_mean > 0 else 1.8
-            b12_scale = ref_b12.mean() / ref_visible_mean if ref_visible_mean > 0 else 1.8
-            
-            restored_b8a = intensity * b8a_scale
-            restored_b11 = intensity * b11_scale
-            restored_b12 = intensity * b12_scale
-        
-        # Create 13-band image with float32 (same as how it's used in preprocess_image)
-        img_13band = np.zeros((13, H, W), dtype=np.float32)
-        
-        # Fill bands used by BandSelector: indices [1, 2, 3, 8, 11, 12]
-        img_13band[1] = restored_b2   # B2 (Blue)
-        img_13band[2] = restored_b3   # B3 (Green)
-        img_13band[3] = restored_b4   # B4 (Red)
-        img_13band[8] = restored_b8a  # B8A (Narrow NIR) - INDEX 8, NOT 7!
-        img_13band[11] = restored_b11 # B11 (SWIR1)
-        img_13band[12] = restored_b12 # B12 (SWIR2)
-        
-        # Fill unused bands (not critical but for completeness)
-        img_13band[0] = restored_b2  # B1
-        img_13band[4] = restored_b3  # B5
-        img_13band[5] = restored_b3  # B6
-        img_13band[6] = restored_b4  # B7
-        img_13band[7] = restored_b8a * 0.95  # B8 (slightly less than B8A)
-        img_13band[9] = restored_b8a * 0.9   # B9
-        img_13band[10] = restored_b11 * 0.95 # B10
-        
-        print(f"   Restored B4 (Red): [{restored_b4.min():.1f}, {restored_b4.max():.1f}]")
-        print(f"   Restored B8A (NIR): [{restored_b8a.min():.1f}, {restored_b8a.max():.1f}]")
-        
-    else:
-        # Fallback: simple scaling to match normalization stats
-        # MEAN = [1370, 1370, 1370, 2630, 2630, 2630] for bands [1,2,3,8,11,12]
-        # STD = [700, 700, 700, 1100, 1100, 1100]
-        print("[WARN] Using fallback scaling (less accurate)")
-        
-        # Scale RGB from 0-255 to approximately match training data range
-        # Visible bands: typical range 0-3000, mean ~1370
-        scale_visible = 3000.0 / 255.0
-        img_scaled = img_float * scale_visible
-        
-        intensity = img_scaled.mean(axis=2)
-        scale_nir = 4500.0 / 3000.0  # NIR bands have higher values
-        
-        img_13band = np.zeros((13, H, W), dtype=np.float32)
-        img_13band[1] = img_scaled[:, :, 2]  # B2 = Blue
-        img_13band[2] = img_scaled[:, :, 1]  # B3 = Green
-        img_13band[3] = img_scaled[:, :, 0]  # B4 = Red
-        img_13band[8] = intensity * scale_nir  # B8A - INDEX 8!
-        img_13band[11] = intensity * scale_nir * 0.9
-        img_13band[12] = intensity * scale_nir * 0.85
-        
-        # Fill other bands
-        for i in [0, 4, 5, 6, 7, 9, 10]:
-            img_13band[i] = img_scaled[:, :, i % 3]
+    # === EMPIRICAL SPECTRAL RECONSTRUCTION ===
+    # Scale RGB from [0, 255] to approximate Sentinel-2 visible band reflectance values
+    # Typical Sentinel-2 visible reflectance range: 200-4000
+    # We use a well-calibrated scaling based on EuroSAT statistics
+    
+    r = img_float[:, :, 0]  # Red channel
+    g = img_float[:, :, 1]  # Green channel
+    b = img_float[:, :, 2]  # Blue channel
+    
+    # Scale RGB to Sentinel-2 reflectance range
+    # EuroSAT visible bands typically range 0-4000, median ~1000-1500
+    scale = 4000.0 / 255.0  # ~15.7
+    
+    # Map to Sentinel-2 bands (bands are ordered as 0-indexed):
+    # B2 (Blue, idx 1), B3 (Green, idx 2), B4 (Red, idx 3)
+    restored_b2 = b * scale  # Blue
+    restored_b3 = g * scale  # Green  
+    restored_b4 = r * scale  # Red
+    
+    # === NIR ESTIMATION (B8A, idx 8) ===
+    # Key remote sensing principle: vegetation has HIGH NIR reflectance
+    # NIR/Red ratio for vegetation ~ 2-6x, for bare soil ~ 1-1.5x
+    # Use Green-Red ratio as vegetation indicator
+    intensity = (r + g + b) / 3.0  # Mean brightness [0-255]
+    
+    # Vegetation index from RGB (excess green: 2G - R - B)
+    excess_green = np.clip((2.0 * g - r - b) / (r + g + b + 1e-8), -1, 1)
+    
+    # For vegetated pixels (high green ratio), NIR is much higher than visible
+    # For non-vegetated pixels, NIR is similar to visible
+    nir_veg_factor = 1.0 + np.clip(excess_green * 3.0, 0, 4.0)  # 1x to 5x for vegetation
+    nir_base = intensity * scale  # Same scale as visible
+    restored_b8a = nir_base * nir_veg_factor
+    # Clamp to realistic Sentinel-2 B8A range
+    restored_b8a = np.clip(restored_b8a, 100, 8000)
+    
+    # === SWIR ESTIMATION (B11, B12, idx 11, 12) ===
+    # SWIR bands are sensitive to moisture content
+    # Dry/bare soil: SWIR ~ similar to NIR
+    # Wet vegetation: SWIR < NIR (water absorption)
+    # Use brightness as proxy, reduce for vegetated areas
+    swir_moisture_factor = 1.0 - np.clip(excess_green * 0.5, 0, 0.5)  # Reduce for vegetation
+    restored_b11 = intensity * scale * swir_moisture_factor * 1.3  # SWIR1 slightly higher than visible
+    restored_b12 = intensity * scale * swir_moisture_factor * 1.1  # SWIR2 slightly lower than SWIR1
+    
+    # Clamp to realistic ranges
+    restored_b11 = np.clip(restored_b11, 50, 6000)
+    restored_b12 = np.clip(restored_b12, 50, 5000)
+    
+    # Create 13-band image
+    img_13band = np.zeros((13, H, W), dtype=np.float32)
+    
+    # Fill bands used by BandSelector: indices [1, 2, 3, 8, 11, 12]
+    img_13band[1] = restored_b2    # B2 (Blue)
+    img_13band[2] = restored_b3    # B3 (Green)
+    img_13band[3] = restored_b4    # B4 (Red)
+    img_13band[8] = restored_b8a   # B8A (Narrow NIR)
+    img_13band[11] = restored_b11  # B11 (SWIR1)
+    img_13band[12] = restored_b12  # B12 (SWIR2)
+    
+    # Fill unused bands (approximate, not critical for inference)
+    img_13band[0] = restored_b2 * 0.85   # B1 (Coastal aerosol, similar to blue)
+    img_13band[4] = (restored_b3 + restored_b4) * 0.5  # B5 (Red Edge 1)
+    img_13band[5] = restored_b4 * 0.9 + restored_b8a * 0.1  # B6 (Red Edge 2)
+    img_13band[6] = restored_b4 * 0.5 + restored_b8a * 0.5  # B7 (Red Edge 3)
+    img_13band[7] = restored_b8a * 0.95  # B8 (NIR, slightly less than B8A)
+    img_13band[9] = restored_b8a * 0.5   # B9 (Water Vapour)
+    img_13band[10] = restored_b11 * 0.3  # B10 (Cirrus)
+    
+    print(f"[OK] RGB reconstructed to 13-band (empirical spectral model)")
+    print(f"   Visible range: B2[{restored_b2.min():.0f}-{restored_b2.max():.0f}], "
+          f"B3[{restored_b3.min():.0f}-{restored_b3.max():.0f}], "
+          f"B4[{restored_b4.min():.0f}-{restored_b4.max():.0f}]")
+    print(f"   NIR B8A[{restored_b8a.min():.0f}-{restored_b8a.max():.0f}], "
+          f"SWIR B11[{restored_b11.min():.0f}-{restored_b11.max():.0f}], "
+          f"B12[{restored_b12.min():.0f}-{restored_b12.max():.0f}]")
     
     return img_13band
 
@@ -431,7 +385,8 @@ def preprocess_image(img_13band, band_selector):
 
 def analyze_image_grid(image_path, model, grid_size=(4, 4), is_rgb=False):
     """
-    Analyze image by dividing into grid and predicting each cell
+    Analyze image by dividing into grid and predicting each cell.
+    Uses GPU batching for significantly faster inference.
     """
     # Ensure model is in eval mode (critical for correct inference)
     model.eval()
@@ -446,86 +401,104 @@ def analyze_image_grid(image_path, model, grid_size=(4, 4), is_rgb=False):
     cell_h, cell_w = H // grid_size[0], W // grid_size[1]
     
     band_selector = BandSelector()
-    predictions = []
-    confidences = []
-    health_scores = []
     
-    # Progress bar for larger grids
+    # === Collect all cells first, then batch predict on GPU ===
     total_cells = grid_size[0] * grid_size[1]
-    use_progress = total_cells > 16  # Show progress for grids larger than 4x4
+    cells_list = []
     
-    if use_progress:
-        from tqdm import tqdm
-        pbar = tqdm(total=total_cells, desc="Analyzing grid cells", leave=False)
-    
-    # Analyze each grid cell
     for i in range(grid_size[0]):
-        row_preds = []
-        row_confs = []
-        row_health = []
         for j in range(grid_size[1]):
-            # Extract cell
             y_start, y_end = i * cell_h, (i + 1) * cell_h
             x_start, x_end = j * cell_w, (j + 1) * cell_w
-            
             cell = img_13band[:, y_start:y_end, x_start:x_end]
             
             # Resize cell to 64x64 if needed
-            # IMPORTANT: Preserve original value range (don't convert to uint8)
             if cell.shape[1] != 64 or cell.shape[2] != 64:
                 if HAS_SCIPY:
-                    # Use scipy zoom to preserve float values and value range
                     zoom_factors = (1.0, 64.0 / cell.shape[1], 64.0 / cell.shape[2])
-                    cell = zoom(cell, zoom_factors, order=1)  # order=1 is bilinear interpolation
+                    cell = zoom(cell, zoom_factors, order=1)
                 else:
-                    # Fallback: use torch interpolation (preserves value range)
-                    cell_tensor = torch.from_numpy(cell).float().unsqueeze(0)  # [1, 13, H, W]
+                    cell_tensor = torch.from_numpy(cell).float().unsqueeze(0)
                     cell_tensor = torch.nn.functional.interpolate(
                         cell_tensor, size=(64, 64), mode='bilinear', align_corners=False
                     )
                     cell = cell_tensor.squeeze(0).numpy()
             
-            # Predict
-            cell_tensor = preprocess_image(cell, band_selector)
-            
-            with torch.no_grad():
-                # Get classification and health prediction
-                output = model(cell_tensor, return_health=True)
-                if isinstance(output, tuple):
-                    classification_output, health_output = output
-                    health_score = health_output[0, 0].item()
-                else:
-                    # Fallback: model doesn't have health head yet, use NDVI as proxy
-                    classification_output = output
-                    if not is_rgb and cell.shape[0] >= 8:
-                        # Calculate NDVI as health proxy
-                        red = cell[3, :, :].astype(float)
-                        nir = cell[7, :, :].astype(float)
-                        ndvi = (nir - red) / (nir + red + 1e-10)
-                        # Normalize NDVI from [-1, 1] to [0, 1] for health score
-                        health_score = (ndvi.mean() + 1) / 2
-                    else:
-                        health_score = 0.5  # Default if can't calculate
-                
-                probs = torch.softmax(classification_output, dim=1)
-                pred_idx = torch.argmax(probs).item()
-                confidence = probs[0][pred_idx].item()
-            
-            row_preds.append(pred_idx)
-            row_confs.append(confidence)
-            row_health.append(health_score)
-            
-            if use_progress:
-                pbar.update(1)
+            cells_list.append(cell)
+    
+    # Batch inference for speed
+    BATCH_SIZE = 64  # Process 64 cells at a time on GPU
+    all_preds = []
+    all_confs = []
+    all_health = []
+    
+    # Progress bar for larger grids
+    use_progress = total_cells > 16
+    if use_progress:
+        from tqdm import tqdm
+        pbar = tqdm(total=total_cells, desc="Analyzing grid cells", leave=False)
+    
+    for batch_start in range(0, total_cells, BATCH_SIZE):
+        batch_end = min(batch_start + BATCH_SIZE, total_cells)
+        batch_cells = cells_list[batch_start:batch_end]
         
-        predictions.append(row_preds)
-        confidences.append(row_confs)
-        health_scores.append(row_health)
+        # Stack into batch tensor [B, 13, 64, 64]
+        batch_np = np.stack(batch_cells, axis=0)
+        batch_tensor = torch.from_numpy(batch_np).float().unsqueeze(0)  # Need [1, 13, H, W] per cell
+        
+        # Process each cell through band selector and stack
+        processed = []
+        for cell_np in batch_cells:
+            cell_tensor = torch.from_numpy(cell_np).float().unsqueeze(0)  # [1, 13, 64, 64]
+            cell_6band = band_selector(cell_tensor)  # [1, 6, 64, 64]
+            processed.append(cell_6band)
+        
+        batch_input = torch.cat(processed, dim=0).to(DEVICE)  # [B, 6, 64, 64]
+        
+        with torch.no_grad():
+            output = model(batch_input, return_health=True)
+            if isinstance(output, tuple):
+                classification_output, health_output = output
+                batch_health = health_output[:, 0].cpu().numpy()
+            else:
+                classification_output = output
+                batch_health = np.full(len(batch_cells), 0.5)
+            
+            probs = torch.softmax(classification_output, dim=1)
+            pred_indices = torch.argmax(probs, dim=1).cpu().numpy()
+            batch_confidences = probs[torch.arange(len(batch_cells)), pred_indices].cpu().numpy()
+        
+        all_preds.extend(pred_indices.tolist())
+        all_confs.extend(batch_confidences.tolist())
+        all_health.extend(batch_health.tolist())
+        
+        if use_progress:
+            pbar.update(batch_end - batch_start)
     
     if use_progress:
         pbar.close()
     
-    return np.array(predictions), np.array(confidences), img_13band, np.array(health_scores)
+    # Reshape to grid
+    predictions = np.array(all_preds).reshape(grid_size)
+    confidences = np.array(all_confs).reshape(grid_size)
+    health_scores = np.array(all_health).reshape(grid_size)
+    
+    # If health scores look untrained (very low variance), fall back to NDVI proxy
+    health_std = health_scores.std()
+    if health_std < 0.02:  # Nearly constant = untrained health head
+        print("[INFO] Health head appears untrained (std=%.4f), using NDVI proxy" % health_std)
+        for i in range(grid_size[0]):
+            for j in range(grid_size[1]):
+                y_start, y_end = i * cell_h, (i + 1) * cell_h
+                x_start, x_end = j * cell_w, (j + 1) * cell_w
+                cell = img_13band[:, y_start:y_end, x_start:x_end]
+                
+                red = cell[3, :, :].astype(float)
+                nir = cell[8, :, :].astype(float)  # Use B8A (index 8) not B8 (index 7)
+                ndvi = (nir - red) / (nir + red + 1e-10)
+                health_scores[i, j] = float(np.clip((ndvi.mean() + 1) / 2, 0, 1))
+    
+    return predictions, confidences, img_13band, health_scores
 
 # ==========================================
 # 4. VISUALIZATION

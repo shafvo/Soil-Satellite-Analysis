@@ -14,6 +14,9 @@ export default function AnalysisPanel({ result, imageUrl, onReset }) {
   )
   const [showGrid, setShowGrid] = useState(true)
 
+  // Use backend-generated preview for TIF files, fallback to local blob URL
+  const effectiveImageUrl = result.image_preview_base64 || imageUrl
+
   // Calculate per-class health statistics
   const classHealthStats = useMemo(() => {
     const stats = {}
@@ -139,9 +142,38 @@ export default function AnalysisPanel({ result, imageUrl, onReset }) {
               showGrid={showGrid}
               selectedCell={selectedCell}
               onCellSelect={setSelectedCell}
-              imageUrl={imageUrl}
+              imageUrl={effectiveImageUrl}
             />
           </div>
+          
+          {/* Original Image Preview */}
+          {effectiveImageUrl && (
+            <div className="gradient-border p-4">
+              <div className="text-xs text-zinc-400 uppercase tracking-wider mb-2 flex items-center gap-2">
+                <span>🛰</span>
+                <span>Original Image — {result.image_info?.is_rgb ? 'RGB' : 'Sentinel-2 Multispectral (RGB composite)'}</span>
+              </div>
+              <div className="flex gap-3 items-start">
+                <img
+                  src={effectiveImageUrl}
+                  alt="Original satellite image"
+                  className="rounded-lg border border-zinc-700 object-cover"
+                  style={{ width: '160px', height: '160px', imageRendering: 'pixelated' }}
+                />
+                <div className="text-xs text-zinc-400 space-y-1">
+                  <p>File: <span className="text-zinc-200">{result.image_info?.filename}</span></p>
+                  <p>Shape: <span className="text-zinc-200">{result.image_info?.image_shape?.join(' × ')}</span></p>
+                  <p>Type: <span className="text-zinc-200">{result.image_info?.is_rgb ? 'RGB Image' : '13-band Multispectral TIF'}</span></p>
+                  <p className="text-zinc-500 mt-2 leading-relaxed">
+                    {result.image_info?.is_rgb
+                      ? 'RGB image — NIR/SWIR bands estimated from spectral relationships'
+                      : 'Real Sentinel-2 data — all spectral bands available for full accuracy'
+                    }
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
           
           {/* Legend */}
           <GridLegend

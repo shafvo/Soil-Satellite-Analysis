@@ -7,6 +7,7 @@ import os
 import json
 import sys
 import time
+import numpy as np
 from pathlib import Path
 from tqdm import tqdm
 
@@ -34,21 +35,27 @@ class Config:
     # Model
     num_classes = 10  # EuroSAT classes
     freeze_backbone = True  # Fine-tuning: freeze Prithvi backbone
-    unfreeze_last_n_layers = 2  # Unfreeze last N transformer blocks
+    unfreeze_last_n_layers = 4  # Unfreeze last N transformer blocks (was 2, now 4 for better adaptation)
     
     # Training
     batch_size = 16
-    epochs = 25
+    epochs = 50  # More epochs for deeper convergence (was 25)
     base_lr = 1e-4
     backbone_lr_multiplier = 0.1  # Lower LR for backbone
     weight_decay = 0.01
-    warmup_epochs = 3
+    warmup_epochs = 5  # Longer warmup for stability (was 3)
     grad_clip_norm = 1.0
     grad_accumulation_steps = 2  # Effective batch = batch_size * this
     
+    # Health Head Training
+    health_loss_weight = 0.3  # Weight for health regression loss vs classification
+    
     # Early Stopping
-    patience = 5
+    patience = 10  # More patience for convergence (was 5)
     min_delta = 0.001
+    
+    # Data Augmentation
+    use_augmentation = True
     
     # Paths
     save_dir = Path("checkpoints")
@@ -259,10 +266,12 @@ class PrithviSoilClassifier(nn.Module):
         """Separate param groups with different learning rates"""
         backbone_params = [p for p in self.backbone.parameters() if p.requires_grad]
         head_params = list(self.head.parameters())
+        health_params = list(self.health_head.parameters())
         
         return [
             {'params': backbone_params, 'lr': base_lr * backbone_lr_mult, 'name': 'backbone'},
-            {'params': head_params, 'lr': base_lr, 'name': 'head'}
+            {'params': head_params, 'lr': base_lr, 'name': 'head'},
+            {'params': health_params, 'lr': base_lr, 'name': 'health_head'}
         ]
 
 # ==========================================
@@ -287,16 +296,80 @@ class BandSelector:
         std = cls.STD.view(1, 6, 1, 1).to(x.device)
         return (x - mean) / std
 
+def compute_ndvi_health(images_13band):
+    """
+    Compute NDVI-based health score as ground truth for health head training.
+    Uses Red (B4, index 3) and NIR (B8A, index 8) bands.
+    Returns health scores in [0, 1] range.
+    """
+    red = images_13band[:, 3, :, :].float()   # B4 (Red)
+    nir = images_13band[:, 8, :, :].float()   # B8A (NIR)
+    
+    # NDVI = (NIR - Red) / (NIR + Red)
+    ndvi = (nir - red) / (nir + red + 1e-8)
+    
+    # Average NDVI per image -> single health score per sample
+    ndvi_mean = ndvi.mean(dim=(1, 2))  # [B]
+    
+    # Normalize from [-1, 1] to [0, 1]
+    health_scores = (ndvi_mean + 1.0) / 2.0
+    health_scores = health_scores.clamp(0.0, 1.0)
+    
+    return health_scores.unsqueeze(1)  # [B, 1]
+
+class SpectralAugmentation:
+    """Data augmentation for multispectral satellite imagery.
+    Applies augmentations that make sense for remote sensing data.
+    """
+    def __init__(self, p=0.5):
+        self.p = p
+    
+    def __call__(self, images):
+        """Apply augmentations to a batch of 13-band images [B, 13, H, W]"""
+        B = images.shape[0]
+        augmented = images.clone()
+        
+        for i in range(B):
+            # Random horizontal flip
+            if torch.rand(1).item() < self.p:
+                augmented[i] = torch.flip(augmented[i], dims=[2])  # flip W
+            
+            # Random vertical flip
+            if torch.rand(1).item() < self.p:
+                augmented[i] = torch.flip(augmented[i], dims=[1])  # flip H
+            
+            # Random 90-degree rotation
+            if torch.rand(1).item() < self.p:
+                k = torch.randint(1, 4, (1,)).item()  # 90, 180, or 270
+                augmented[i] = torch.rot90(augmented[i], k, dims=[1, 2])
+            
+            # Spectral jitter: slight random scaling per band (simulates atmospheric variation)
+            if torch.rand(1).item() < self.p * 0.5:
+                jitter = 1.0 + (torch.rand(13, 1, 1) - 0.5) * 0.1  # ±5% per band
+                augmented[i] = augmented[i] * jitter.to(augmented.device)
+            
+            # Random brightness shift (simulates illumination changes)
+            if torch.rand(1).item() < self.p * 0.3:
+                brightness = 1.0 + (torch.rand(1).item() - 0.5) * 0.2  # ±10%
+                augmented[i] = augmented[i] * brightness
+        
+        return augmented
+
 def get_dataloaders(batch_size=32, val_split=0.2, seed=42, root=None):
     """Create train/val dataloaders with proper seeding"""
     # Auto-detect dataset path if not provided
     if root is None:
         # Get script directory (Model/) and go up to project root
-        script_dir = Path(__file__).parent.parent  # Go from Model/ to project root
-        # Try common locations
+        script_dir = Path(__file__).parent.parent  # Go from Model/ to Backend/
+        project_root = script_dir.parent           # Go from Backend/ to project root
+        # Try common locations - search from project root first
         possible_paths = [
+            project_root / "Data" / "eurosat_data",
+            project_root / "Data" / "eurosat_data" / "ds",
+            project_root / "Data" / "eurosat_data" / "EuroSATallBands",
+            project_root / "Data" / "eurosat_data" / "EuroSATallBands" / "ds",
             script_dir / "Data" / "eurosat_data",
-            script_dir / "Data" / "eurosat_data" / "ds",  # Try ds subdirectory
+            script_dir / "Data" / "eurosat_data" / "ds",
             Path("Data/eurosat_data"),
             Path("eurosat_data"),
             Path("../Data/eurosat_data"),
@@ -395,27 +468,35 @@ def get_lr_scheduler(optimizer, epochs, warmup_epochs, steps_per_epoch):
     return optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 @torch.no_grad()
-def validate(model, val_loader, criterion, band_selector):
-    """Validation loop with accuracy metrics"""
+def validate(model, val_loader, criterion, health_criterion, band_selector, health_loss_weight=0.3):
+    """Validation loop with accuracy + health metrics"""
     model.eval()
     total_loss = 0
+    total_health_loss = 0
     correct = 0
     total = 0
     
     for batch in val_loader:
-        images = band_selector(batch["image"]).to(DEVICE)
+        raw_images = batch["image"].to(DEVICE)
+        images = band_selector(raw_images)
         labels = batch["label"].to(DEVICE, dtype=torch.long)
         
-        with torch.amp.autocast('cuda', enabled=torch.cuda.is_available()):
-            outputs = model(images)
-            loss = criterion(outputs, labels)
+        # Compute NDVI-based health ground truth
+        health_gt = compute_ndvi_health(raw_images).to(DEVICE)
         
-        total_loss += loss.item() * labels.size(0)
-        _, predicted = outputs.max(1)
+        with torch.amp.autocast('cuda', enabled=torch.cuda.is_available()):
+            classification, health_pred = model(images, return_health=True)
+            cls_loss = criterion(classification, labels)
+            h_loss = health_criterion(health_pred, health_gt)
+            loss = cls_loss + health_loss_weight * h_loss
+        
+        total_loss += cls_loss.item() * labels.size(0)
+        total_health_loss += h_loss.item() * labels.size(0)
+        _, predicted = classification.max(1)
         correct += predicted.eq(labels).sum().item()
         total += labels.size(0)
     
-    return total_loss / total, 100.0 * correct / total
+    return total_loss / total, 100.0 * correct / total, total_health_loss / total
 
 def train_model(model, train_loader, val_loader, config):
     """
@@ -425,11 +506,14 @@ def train_model(model, train_loader, val_loader, config):
     - Learning rate warmup
     - Early stopping
     - Best model checkpointing
+    - Health head training with NDVI supervision
+    - Data augmentation
     """
     config.save_dir.mkdir(exist_ok=True)
     band_selector = BandSelector()
+    augmenter = SpectralAugmentation(p=0.5) if config.use_augmentation else None
     
-    # Optimizer with layer-wise learning rates
+    # Optimizer with layer-wise learning rates (now includes health_head)
     param_groups = model.get_param_groups(config.base_lr, config.backbone_lr_multiplier)
     optimizer = optim.AdamW(param_groups, weight_decay=config.weight_decay)
     
@@ -439,6 +523,7 @@ def train_model(model, train_loader, val_loader, config):
     )
     
     criterion = nn.CrossEntropyLoss(label_smoothing=0.1)  # Label smoothing helps
+    health_criterion = nn.MSELoss()  # Regression loss for health scores
     scaler = torch.amp.GradScaler('cuda', enabled=torch.cuda.is_available())
     early_stopping = EarlyStopping(config.patience, config.min_delta)
     
@@ -446,11 +531,15 @@ def train_model(model, train_loader, val_loader, config):
     
     print("\n" + "="*60)
     print("🌱 TRAINING PRITHVI SOIL/CROP CLASSIFIER")
+    print("   📋 Config: epochs=%d, unfreeze=%d layers, health_weight=%.2f" % (
+        config.epochs, config.unfreeze_last_n_layers, config.health_loss_weight))
+    print("   🔧 Augmentation: %s" % ("ON" if config.use_augmentation else "OFF"))
     print("="*60)
     
     for epoch in range(config.epochs):
         model.train()
-        total_loss = 0
+        total_cls_loss = 0
+        total_health_loss = 0
         correct = 0
         total = 0
         start_time = time.time()
@@ -458,17 +547,29 @@ def train_model(model, train_loader, val_loader, config):
         pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{config.epochs}", leave=False)
         
         for step, batch in enumerate(pbar):
-            images = band_selector(batch["image"]).to(DEVICE, non_blocking=True)
+            raw_images = batch["image"].to(DEVICE, non_blocking=True)
             labels = batch["label"].to(DEVICE, dtype=torch.long, non_blocking=True)
             
-            # Mixed Precision Forward
+            # Compute NDVI-based health ground truth BEFORE augmentation
+            health_gt = compute_ndvi_health(raw_images).to(DEVICE)
+            
+            # Apply data augmentation (on raw 13-band images, before band selection)
+            if augmenter is not None:
+                raw_images = augmenter(raw_images)
+            
+            # Select and normalize bands
+            images = band_selector(raw_images)
+            
+            # Mixed Precision Forward - now with health head
             with torch.amp.autocast('cuda', enabled=torch.cuda.is_available()):
-                outputs = model(images)
-                loss = criterion(outputs, labels)
-                loss = loss / config.grad_accumulation_steps  # Scale for accumulation
+                classification, health_pred = model(images, return_health=True)
+                cls_loss = criterion(classification, labels)
+                h_loss = health_criterion(health_pred, health_gt)
+                combined_loss = cls_loss + config.health_loss_weight * h_loss
+                combined_loss = combined_loss / config.grad_accumulation_steps
             
             # Backward with gradient scaling
-            scaler.scale(loss).backward()
+            scaler.scale(combined_loss).backward()
             
             # Gradient accumulation step
             if (step + 1) % config.grad_accumulation_steps == 0:
@@ -481,20 +582,25 @@ def train_model(model, train_loader, val_loader, config):
                 scheduler.step()
             
             # Metrics
-            total_loss += loss.item() * config.grad_accumulation_steps
-            _, predicted = outputs.max(1)
+            total_cls_loss += cls_loss.item()
+            total_health_loss += h_loss.item()
+            _, predicted = classification.max(1)
             correct += predicted.eq(labels).sum().item()
             total += labels.size(0)
             
             # Progress bar update
             pbar.set_postfix({
-                'loss': f'{total_loss/(step+1):.4f}',
+                'cls_loss': f'{total_cls_loss/(step+1):.4f}',
+                'h_loss': f'{total_health_loss/(step+1):.4f}',
                 'acc': f'{100.*correct/total:.1f}%'
             })
         
-        # Validation
-        val_loss, val_acc = validate(model, val_loader, criterion, band_selector)
-        train_loss = total_loss / len(train_loader)
+        # Validation (now includes health metrics)
+        val_loss, val_acc, val_health_loss = validate(
+            model, val_loader, criterion, health_criterion, band_selector, config.health_loss_weight
+        )
+        train_loss = total_cls_loss / len(train_loader)
+        train_health = total_health_loss / len(train_loader)
         train_acc = 100.0 * correct / total
         
         # GPU Memory
@@ -506,6 +612,7 @@ def train_model(model, train_loader, val_loader, config):
         print(f"Epoch {epoch+1:02d}/{config.epochs} | "
               f"Train: {train_loss:.4f} ({train_acc:.1f}%) | "
               f"Val: {val_loss:.4f} ({val_acc:.1f}%) | "
+              f"Health: {train_health:.4f}/{val_health_loss:.4f} | "
               f"LR: {current_lr:.2e} | VRAM: {mem:.1f}GB | {elapsed:.1f}s")
         
         # Checkpointing
@@ -518,6 +625,8 @@ def train_model(model, train_loader, val_loader, config):
                 'optimizer_state_dict': optimizer.state_dict(),
                 'val_acc': val_acc,
                 'val_loss': val_loss,
+                'val_health_loss': val_health_loss,
+                'health_trained': True,  # Flag that health head was trained
             }, config.save_dir / config.best_model_name)
             print(f"  💾 New best model saved! Val Acc: {val_acc:.2f}%")
         

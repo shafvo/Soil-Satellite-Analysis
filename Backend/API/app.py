@@ -3,6 +3,8 @@ FastAPI wrapper for Prithvi Soil/Crop Classifier
 Provides REST API endpoints for geospatial image analysis
 """
 import sys
+import base64
+import io
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 import tempfile
@@ -104,6 +106,7 @@ class AnalysisResponse(BaseModel):
     class_distribution: List[ClassDistribution]
     top_classes: List[Dict[str, Any]]
     image_info: Dict[str, Any]
+    image_preview_base64: Optional[str] = None  # Base64 RGB preview for TIF files
 
 class HealthResponse(BaseModel):
     """Health check response"""
@@ -115,6 +118,43 @@ class HealthResponse(BaseModel):
 # ==========================================
 # 4. UTILITY FUNCTIONS
 # ==========================================
+
+def generate_rgb_preview(img_13band: np.ndarray) -> Optional[str]:
+    """Generate a base64-encoded RGB PNG preview from a 13-band image.
+    Uses bands B4 (Red, idx 3), B3 (Green, idx 2), B2 (Blue, idx 1).
+    Returns base64 string or None on failure.
+    """
+    try:
+        from PIL import Image as PILImage
+        
+        # Extract RGB bands
+        red = img_13band[3].astype(np.float32)   # B4
+        green = img_13band[2].astype(np.float32)  # B3
+        blue = img_13band[1].astype(np.float32)   # B2
+        
+        rgb = np.stack([red, green, blue], axis=-1)  # [H, W, 3]
+        
+        # Min-max normalize to 0-255
+        rgb_min = rgb.min()
+        rgb_max = rgb.max()
+        if rgb_max > rgb_min:
+            rgb_norm = ((rgb - rgb_min) / (rgb_max - rgb_min) * 255).astype(np.uint8)
+        else:
+            rgb_norm = np.zeros_like(rgb, dtype=np.uint8)
+        
+        # Upscale to a reasonable preview size (256x256)
+        img_pil = PILImage.fromarray(rgb_norm)
+        img_pil = img_pil.resize((256, 256), PILImage.Resampling.NEAREST)
+        
+        # Encode to base64 PNG
+        buf = io.BytesIO()
+        img_pil.save(buf, format='PNG')
+        buf.seek(0)
+        b64 = base64.b64encode(buf.read()).decode('utf-8')
+        return f"data:image/png;base64,{b64}"
+    except Exception as e:
+        print(f"[WARN] Could not generate RGB preview: {e}")
+        return None
 
 def process_analysis_results(
     predictions: np.ndarray,
@@ -282,6 +322,9 @@ async def analyze_image(
                 "is_rgb": detected_is_rgb,
                 "auto_detected": is_rgb is None
             }
+            
+            # Generate RGB preview (works for TIF and RGB inputs)
+            results["image_preview_base64"] = generate_rgb_preview(img_13band)
             
             return AnalysisResponse(**results)
             

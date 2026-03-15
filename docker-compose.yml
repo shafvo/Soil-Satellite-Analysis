@@ -1,0 +1,27 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Backend/Dockerfile
+    image: ${BACKEND_IMAGE:-soil-system-backend}
+    restart: unless-stopped
+    ports:
+      - "8000:8000"          # expose for direct API access / debugging
+    environment:
+      - PYTHONUNBUFFERED=1
+    volumes:
+      # Upload models to the server at /opt/soil-system/models/ then they are
+      # mounted read-only into the paths the code expects:
+      - ./models/Prithvi_EO_V1_100M.pt:/app/prithvi_model/Prithvi_EO_V1_100M.pt:ro
+      - ./models/prithvi_soil_best.pth:/app/Model/checkpoints/prithvi_soil_best.pth:ro
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Frontend/Dockerfile
+    image: ${FRONTEND_IMAGE:-soil-system-frontend}
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      - backend
